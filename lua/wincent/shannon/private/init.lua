@@ -11,6 +11,51 @@ function M.set_agents(list)
   end
 end
 
+local function parse_process_table(ps_output)
+  local procs = {}
+  for line in ps_output:gmatch('[^\r\n]+') do
+    local pid_s, ppid_s, stat, tty = line:match('^%s*(%d+)%s+(%d+)%s+(%S+)%s+(%S+)')
+    if pid_s then
+      procs[tonumber(pid_s)] = {
+        ppid = tonumber(ppid_s),
+        stat = stat,
+        tty = tty,
+      }
+    end
+  end
+  return procs
+end
+
+local function is_foreground_tty(proc)
+  return proc ~= nil
+    and proc.tty ~= '?'
+    and proc.tty ~= '??'
+    and proc.tty ~= '-'
+    and proc.stat:find('+', 1, true) ~= nil
+end
+
+local function find_pane_for_pid(pid, pane_pids, procs)
+  local current = pid
+  for _ = 1, 10 do
+    local proc = procs[current]
+    if not is_foreground_tty(proc) then
+      return nil
+    end
+    if pane_pids[current] then
+      return pane_pids[current]
+    end
+    local ppid = proc.ppid
+    if not ppid or ppid <= 1 then
+      return nil
+    end
+    if pane_pids[ppid] then
+      return pane_pids[ppid]
+    end
+    current = ppid
+  end
+  return nil
+end
+
 local function find_agent_pane()
   local current_pane = vim.env.TMUX_PANE
   if not current_pane then
@@ -18,27 +63,27 @@ local function find_agent_pane()
   end
 
   local pane_pids = {}
-  local pane_output = vim.fn.system("tmux list-panes -F '#{pane_id} #{pane_pid}'")
+  local pane_output = vim.fn.system({ 'tmux', 'list-panes', '-F', '#{pane_id} #{pane_pid}' })
   for pane_id, pane_pid in pane_output:gmatch('(%%[%d]+)%s+(%d+)') do
     if pane_id ~= current_pane then
       pane_pids[tonumber(pane_pid)] = pane_id
     end
   end
 
+  if next(pane_pids) == nil then
+    return nil
+  end
+
+  local procs = parse_process_table(
+    vim.fn.system({ 'ps', '-eo', 'pid=,ppid=,stat=,tty=' })
+  )
+
   for _, agent in ipairs(agents) do
     local agent_pids = vim.fn.system({ 'pgrep', '-x', agent })
     for pid_str in agent_pids:gmatch('%d+') do
-      local pid = pid_str
-      for _ = 1, 10 do
-        local ppid = vim.trim(vim.fn.system({ 'ps', '-p', pid, '-o', 'ppid=' }))
-        if ppid == '' or ppid == '1' then
-          break
-        end
-        local ppid_num = tonumber(ppid)
-        if ppid_num and pane_pids[ppid_num] then
-          return pane_pids[ppid_num]
-        end
-        pid = ppid
+      local pane_id = find_pane_for_pid(tonumber(pid_str), pane_pids, procs)
+      if pane_id then
+        return pane_id
       end
     end
   end
