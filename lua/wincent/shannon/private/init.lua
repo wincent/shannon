@@ -11,6 +11,48 @@ function M.set_agents(list)
   end
 end
 
+local uv = vim.uv or vim.loop
+
+local function normalize_path(path)
+  if not path or path == '' then
+    return nil
+  end
+  local resolved = uv.fs_realpath(path) or path
+  if resolved ~= '/' then
+    resolved = resolved:gsub('/+$', '')
+  end
+  return resolved
+end
+
+local function cwd_match_score(nvim_cwd, pane_cwd)
+  if not nvim_cwd or not pane_cwd then
+    return 0, 0
+  end
+  if nvim_cwd == pane_cwd then
+    return 2, #pane_cwd
+  end
+  if pane_cwd ~= '/' and nvim_cwd:sub(1, #pane_cwd + 1) == pane_cwd .. '/' then
+    return 1, #pane_cwd
+  end
+  if nvim_cwd ~= '/' and pane_cwd:sub(1, #nvim_cwd + 1) == nvim_cwd .. '/' then
+    return 1, #nvim_cwd
+  end
+  return 0, 0
+end
+
+local function candidate_is_better(a, b)
+  if a.cwd_tier ~= b.cwd_tier then
+    return a.cwd_tier > b.cwd_tier
+  end
+  if a.cwd_prefix_len ~= b.cwd_prefix_len then
+    return a.cwd_prefix_len > b.cwd_prefix_len
+  end
+  if a.last ~= b.last then
+    return a.last
+  end
+  return a.depth < b.depth
+end
+
 local function parse_process_table(ps_output)
   local procs = {}
   for line in ps_output:gmatch('[^\r\n]+') do
@@ -36,20 +78,20 @@ end
 
 local function find_pane_for_pid(pid, pane_pids, procs)
   local current = pid
-  for _ = 1, 10 do
+  for depth = 0, 9 do
     local proc = procs[current]
     if not is_foreground_tty(proc) then
       return nil
     end
     if pane_pids[current] then
-      return pane_pids[current]
+      return pane_pids[current], depth
     end
     local ppid = proc.ppid
     if not ppid or ppid <= 1 then
       return nil
     end
     if pane_pids[ppid] then
-      return pane_pids[ppid]
+      return pane_pids[ppid], depth + 1
     end
     current = ppid
   end
@@ -63,10 +105,21 @@ local function find_agent_pane()
   end
 
   local pane_pids = {}
-  local pane_output = vim.fn.system({ 'tmux', 'list-panes', '-F', '#{pane_id} #{pane_pid}' })
-  for pane_id, pane_pid in pane_output:gmatch('(%%[%d]+)%s+(%d+)') do
-    if pane_id ~= current_pane then
-      pane_pids[tonumber(pane_pid)] = pane_id
+  local pane_output = vim.fn.system({
+    'tmux',
+    'list-panes',
+    '-F',
+    '#{pane_id}\t#{pane_pid}\t#{pane_last}\t#{pane_current_path}',
+  })
+  for line in pane_output:gmatch('[^\r\n]+') do
+    local pane_id, pane_pid, pane_last, pane_cwd =
+      line:match('^(%%[%d]+)\t(%d+)\t([01])\t(.*)$')
+    if pane_id and pane_id ~= current_pane then
+      pane_pids[tonumber(pane_pid)] = {
+        id = pane_id,
+        last = pane_last == '1',
+        cwd = normalize_path(pane_cwd),
+      }
     end
   end
 
@@ -77,14 +130,29 @@ local function find_agent_pane()
   local procs = parse_process_table(
     vim.fn.system({ 'ps', '-eo', 'pid=,ppid=,stat=,tty=' })
   )
+  local nvim_cwd = normalize_path(vim.fn.getcwd())
 
   for _, agent in ipairs(agents) do
+    local best = nil
     local agent_pids = vim.fn.system({ 'pgrep', '-x', agent })
     for pid_str in agent_pids:gmatch('%d+') do
-      local pane_id = find_pane_for_pid(tonumber(pid_str), pane_pids, procs)
-      if pane_id then
-        return pane_id
+      local pane, depth = find_pane_for_pid(tonumber(pid_str), pane_pids, procs)
+      if pane then
+        local cwd_tier, cwd_prefix_len = cwd_match_score(nvim_cwd, pane.cwd)
+        local candidate = {
+          id = pane.id,
+          cwd_tier = cwd_tier,
+          cwd_prefix_len = cwd_prefix_len,
+          last = pane.last,
+          depth = depth,
+        }
+        if not best or candidate_is_better(candidate, best) then
+          best = candidate
+        end
       end
+    end
+    if best then
+      return best.id
     end
   end
 

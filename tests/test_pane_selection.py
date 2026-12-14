@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -14,6 +15,12 @@ vim.opt.rtp:prepend(vim.env.SHANNON_ROOT)
 local spec = vim.json.decode(vim.env.SHANNON_SPEC)
 
 vim.env.TMUX_PANE = spec.current_pane ~= vim.NIL and spec.current_pane or nil
+
+if spec.nvim_cwd ~= vim.NIL then
+  vim.fn.getcwd = function()
+    return spec.nvim_cwd
+  end
+end
 
 vim.fn.system = function(cmd)
   if type(cmd) ~= 'table' then
@@ -46,14 +53,20 @@ def format_ps(rows):
 
 
 def format_panes(rows):
-    return "\n".join(
-        "{} {}".format(pane_id, pane_pid) for pane_id, pane_pid in rows
-    ) + "\n"
+    lines = []
+    for row in rows:
+        if len(row) == 2:
+            pane_id, pane_pid = row
+            pane_last, pane_cwd = 0, "/workspace"
+        else:
+            pane_id, pane_pid, pane_last, pane_cwd = row
+        lines.append("{}\t{}\t{}\t{}".format(pane_id, pane_pid, pane_last, pane_cwd))
+    return "\n".join(lines) + "\n"
 
 
 @unittest.skipUnless(NVIM, "requires nvim")
 class PaneSelectionTests(unittest.TestCase):
-    def get_pane(self, *, current_pane, panes, ps, pgrep, agents=None):
+    def get_pane(self, *, current_pane, panes, ps, pgrep, agents=None, nvim_cwd="/workspace"):
         spec = {
             "current_pane": current_pane,
             "panes": format_panes(panes),
@@ -63,6 +76,7 @@ class PaneSelectionTests(unittest.TestCase):
                 for name, pids in pgrep.items()
             },
             "agents": agents,
+            "nvim_cwd": nvim_cwd,
         }
         env = dict(os.environ)
         env.pop("TMUX_PANE", None)
@@ -216,6 +230,207 @@ class PaneSelectionTests(unittest.TestCase):
             pgrep={"pi": [201]},
         )
         self.assertIsNone(pane)
+
+    def test_prefers_exact_cwd_match_over_unrelated_last_pane(self):
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/shannon",
+            panes=[
+                ("%1", 100, 0, "/code/shannon"),
+                ("%2", 200, 1, "/code/tasks"),
+                ("%3", 300, 0, "/code/shannon"),
+            ],
+            ps=[
+                (100, 1, "Ss", "ttys001"),
+                (200, 1, "Ss", "ttys002"),
+                (201, 200, "S+", "ttys002"),
+                (300, 1, "Ss", "ttys003"),
+                (301, 300, "S+", "ttys003"),
+            ],
+            pgrep={"pi": [201, 301]},
+        )
+        self.assertEqual(pane, "%3")
+
+    def test_prefers_exact_cwd_over_ancestor_and_closer_ancestor_over_distant(self):
+        ps = [
+            (100, 1, "Ss", "ttys001"),
+            (200, 1, "Ss", "ttys002"),
+            (201, 200, "S+", "ttys002"),
+            (300, 1, "Ss", "ttys003"),
+            (301, 300, "S+", "ttys003"),
+            (400, 1, "Ss", "ttys004"),
+            (401, 400, "S+", "ttys004"),
+        ]
+
+        # Exact match beats ancestor.
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/mono/pkg",
+            panes=[
+                ("%1", 100, 0, "/code/mono/pkg"),
+                ("%2", 200, 1, "/code/mono"),
+                ("%3", 300, 0, "/code/mono/pkg"),
+                ("%4", 400, 0, "/code"),
+            ],
+            ps=ps,
+            pgrep={"pi": [201, 301, 401]},
+        )
+        self.assertEqual(pane, "%3")
+
+        # Closer ancestor beats distant ancestor, and both beat unrelated.
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/mono/pkg/sub",
+            panes=[
+                ("%1", 100, 0, "/code/mono/pkg/sub"),
+                ("%2", 200, 0, "/code"),
+                ("%3", 300, 0, "/code/mono"),
+                ("%4", 400, 1, "/other"),
+            ],
+            ps=ps,
+            pgrep={"pi": [201, 301, 401]},
+        )
+        self.assertEqual(pane, "%3")
+
+        # Neovim at repo root matches agent in subdirectory over unrelated.
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/mono",
+            panes=[
+                ("%1", 100, 0, "/code/mono"),
+                ("%2", 200, 1, "/other"),
+                ("%3", 300, 0, "/code/mono/pkg"),
+                ("%4", 400, 0, "/"),
+            ],
+            ps=ps,
+            pgrep={"pi": [201, 301, 401]},
+        )
+        self.assertEqual(pane, "%3")
+
+    def test_cwd_prefix_requires_path_boundary_and_ignores_root(self):
+        ps = [
+            (100, 1, "Ss", "ttys001"),
+            (200, 1, "Ss", "ttys002"),
+            (201, 200, "S+", "ttys002"),
+            (300, 1, "Ss", "ttys003"),
+            (301, 300, "S+", "ttys003"),
+        ]
+        # `/code/repo` must not match `/code/repo-other`, and `/` must not
+        # count as a nested match; `pane_last` therefore breaks the tie.
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/repo-other",
+            panes=[
+                ("%1", 100, 0, "/code/repo-other"),
+                ("%2", 200, 0, "/code/repo"),
+                ("%3", 300, 1, "/other"),
+            ],
+            ps=ps,
+            pgrep={"pi": [201, 301]},
+        )
+        self.assertEqual(pane, "%3")
+
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/repo",
+            panes=[
+                ("%1", 100, 0, "/code/repo"),
+                ("%2", 200, 0, "/"),
+                ("%3", 300, 1, "/other"),
+            ],
+            ps=ps,
+            pgrep={"pi": [201, 301]},
+        )
+        self.assertEqual(pane, "%3")
+
+    def test_handles_spaces_trailing_slashes_and_symlinks_in_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "My Project"
+            real_dir.mkdir()
+            link_dir = Path(tmp) / "link"
+            link_dir.symlink_to(real_dir)
+
+            pane = self.get_pane(
+                current_pane="%1",
+                nvim_cwd=str(link_dir) + "/",
+                panes=[
+                    ("%1", 100, 0, str(link_dir)),
+                    ("%2", 200, 1, "/other"),
+                    ("%3", 300, 0, str(real_dir)),
+                ],
+                ps=[
+                    (100, 1, "Ss", "ttys001"),
+                    (200, 1, "Ss", "ttys002"),
+                    (201, 200, "S+", "ttys002"),
+                    (300, 1, "Ss", "ttys003"),
+                    (301, 300, "S+", "ttys003"),
+                ],
+                pgrep={"pi": [201, 301]},
+            )
+            self.assertEqual(pane, "%3")
+
+    def test_prefers_last_visited_pane_on_cwd_tie(self):
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/tasks",
+            panes=[
+                ("%1", 100, 0, "/code/tasks"),
+                ("%2", 200, 0, "/code/tasks"),
+                ("%3", 300, 1, "/code/tasks"),
+            ],
+            ps=[
+                (100, 1, "Ss", "ttys001"),
+                (200, 1, "Ss", "ttys002"),
+                (201, 200, "S+", "ttys002"),
+                (300, 1, "Ss", "ttys003"),
+                (301, 300, "S+", "ttys003"),
+            ],
+            pgrep={"pi": [201, 301]},
+        )
+        self.assertEqual(pane, "%3")
+
+    def test_prefers_shallower_depth_on_cwd_and_last_tie(self):
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/tasks",
+            panes=[
+                ("%1", 100, 0, "/code/tasks"),
+                ("%2", 200, 0, "/code/tasks"),
+                ("%3", 300, 0, "/code/tasks"),
+            ],
+            ps=[
+                (100, 1, "Ss", "ttys001"),
+                (200, 1, "Ss", "ttys002"),
+                (201, 200, "S+", "ttys002"),   # wrapper 1
+                (202, 201, "Ss+", "ttys010"),  # wrapper 2
+                (203, 202, "Ss+", "ttys011"),  # pi at depth 3
+                (300, 1, "Ss", "ttys003"),
+                (301, 300, "S+", "ttys003"),   # pi at depth 1
+            ],
+            pgrep={"pi": [203, 301]},
+        )
+        self.assertEqual(pane, "%3")
+
+    def test_preserves_agent_priority_over_cwd_and_last(self):
+        pane = self.get_pane(
+            current_pane="%1",
+            nvim_cwd="/code/shannon",
+            panes=[
+                ("%1", 100, 0, "/code/shannon"),
+                ("%2", 200, 0, "/code/other"),
+                ("%3", 300, 1, "/code/shannon"),
+            ],
+            ps=[
+                (100, 1, "Ss", "ttys001"),
+                (200, 1, "Ss", "ttys002"),
+                (201, 200, "S+", "ttys002"),   # pi in another dir
+                (300, 1, "Ss", "ttys003"),
+                (301, 300, "S+", "ttys003"),   # claude in same dir & last
+            ],
+            pgrep={"pi": [201], "claude": [301]},
+            agents=["pi", "claude"],
+        )
+        self.assertEqual(pane, "%2")
 
 
 if __name__ == "__main__":
